@@ -1,0 +1,95 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 每天 UTC 22:00（北京时间 06:00）检查一次 owenuone/Zyo
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 对比上游
+        id: check
+        run: |
+          git remote add upstream https://github.com/owenuone/Zyo.git
+          git fetch --quiet upstream main
+          count=$(git rev-list --count HEAD..upstream/main)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then
+            echo "上游新增 $count 个提交："
+            git log --oneline HEAD..upstream/main | sed 's/^/  /'
+          else
+            echo "上游无更新"
+          fi
+
+      - name: 尝试合并并推送分支
+        id: merge
+        if: steps.check.outputs.count != '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          branch="chore/upstream-$(date -u +%Y%m%d)"
+          git checkout -b "$branch"
+
+          if git merge --no-edit upstream/main; then
+            git push origin "$branch"
+            echo "status=merged" >> "$GITHUB_OUTPUT"
+            echo "branch=$branch" >> "$GITHUB_OUTPUT"
+            echo "合并成功，已推送 $branch"
+          else
+            files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            git merge --abort
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            echo "files=$files" >> "$GITHUB_OUTPUT"
+            git log --oneline HEAD..upstream/main > upstream.log
+            echo "合并冲突：$files"
+          fi
+
+      - name: 创建 PR
+        if: steps.merge.outputs.status == 'merged'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr create \
+            --title "chore: 同步上游 $(date -u +%Y-%m-%d)" \
+            --body "自动同步 \`owenuone/Zyo\` 的最新提交。合并后 build 工作流会自动验证两个架构。" \
+            --base "${{ github.event.repository.default_branch }}" \
+            --head "${{ steps.merge.outputs.branch }}" || true
+
+      - name: 冲突时提 issue
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "自动合并失败，需要手动处理。"
+            echo
+            echo "### 冲突文件"
+            echo '```'
+            echo "${{ steps.merge.outputs.files }}"
+            echo '```'
+            echo
+            echo "### 上游提交"
+            echo '```'
+            cat upstream.log
+            echo '```'
+            echo
+            echo "本地处理："
+            echo '```bash'
+            echo "git remote add upstream https://github.com/owenuone/Zyo.git"
+            echo "git fetch upstream main"
+            echo "git merge upstream/main"
+            echo '```'
+          } > body.md
+          gh issue create --title "上游更新需要手动合并（$(date -u +%Y-%m-%d)）" --body-file body.md || true

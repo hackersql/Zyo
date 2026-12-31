@@ -13,6 +13,23 @@ public enum Focus: Equatable, Sendable {
 public enum Key: Equatable, Sendable {
     case character(Character)
     case space, backspace, enter, tab, shiftTab, up, down, left, right, escape
+    /// =：展开或收起候选网格
+    case expand
+    /// +：展开网格时把光标移到下一行（搜狗习惯）
+    case nextRow
+}
+
+/// 展开网格里的候选；page 与 index 用于回到 rime 对应页再选中
+public struct CandidateSlot: Equatable, Sendable {
+    public let title: String
+    public let page: Int
+    public let index: Int
+
+    public init(title: String, page: Int, index: Int) {
+        self.title = title
+        self.page = page
+        self.index = index
+    }
 }
 
 public enum ComposerAction: Equatable, Sendable {
@@ -60,7 +77,6 @@ public struct EngineState: Equatable, Sendable {
 }
 
 /// 拼音转换引擎（rime）的抽象，便于用假引擎测试 Composer。
-@MainActor
 public protocol ConversionEngine: AnyObject {
     var state: EngineState { get }
     /// 返回引擎是否消费了该按键
@@ -70,13 +86,16 @@ public protocol ConversionEngine: AnyObject {
     func selectCandidate(at index: Int)
     func highlightCandidate(at index: Int)
     func changePage(backward: Bool)
+    /// 从当前页起向后收集最多 limit 个候选；返回后页位置与高亮保持不变
+    func collectCandidates(limit: Int) -> [CandidateSlot]
+    /// 跨页选中：先翻到第 page 页，再选其中第 index 个
+    func selectCandidate(page: Int, index: Int)
     /// 强制结束输入，返回应上屏的文本
     func commitComposition() -> String?
     func clear()
 }
 
 /// 输入状态机。中→外模式由 ConversionEngine 提供候选；外→中模式唯一候选就是原始外语输入。
-@MainActor
 public struct Composer {
     public let direction: Direction
     private let engine: (any ConversionEngine)?
@@ -86,6 +105,16 @@ public struct Composer {
     public var buffersSentence: Bool
     public private(set) var focus: Focus = .candidates
     public private(set) var translation: TranslationState = .none
+    /// 流式译文还没输出完时不能上屏，否则会提交半句
+    public private(set) var translationComplete = true
+    /// 展开网格的候选（空表示收起）
+    public private(set) var expandedSlots: [CandidateSlot] = []
+    public private(set) var expandedHighlight = 0
+    /// 展开网格每行几个
+    public static let expandedColumns = 5
+    /// 展开时最多收集多少个候选
+    public static let expandedLimit = 20
+    public var isExpanded: Bool { !expandedSlots.isEmpty }
 
     /// engine 为 nil 时为外→中模式
     public init(engine: (any ConversionEngine)? = nil, buffersSentence: Bool = false) {
@@ -112,6 +141,7 @@ public struct Composer {
 
     /// 拼音已选完、只剩句子缓冲时，唯一候选就是整句
     public var candidates: [String] {
+        if isExpanded { return expandedSlots.map(\.title) }
         if let engine {
             if engine.state.isComposing { return engine.state.candidates }
             return sentence.isEmpty ? [] : [sentence]
@@ -120,6 +150,7 @@ public struct Composer {
     }
 
     public var highlightedIndex: Int {
+        if isExpanded { return expandedHighlight }
         guard let engine, engine.state.isComposing else { return 0 }
         return engine.state.highlightedIndex
     }
@@ -127,6 +158,9 @@ public struct Composer {
     /// 待提交文本 = 句子缓冲 + 已确认分段 + 当前高亮候选，也是译文行翻译的对象。
     public var pendingText: String {
         guard let state = engine?.state else { return foreignInput }
+        if isExpanded, expandedSlots.indices.contains(expandedHighlight) {
+            return sentence + expandedSlots[expandedHighlight].title
+        }
         guard state.isComposing else { return sentence }
         let highlighted = state.candidates.indices.contains(state.highlightedIndex)
             ? state.candidates[state.highlightedIndex] : ""
@@ -149,6 +183,11 @@ public struct Composer {
     }
 
     public mutating func selectCandidate(at index: Int) -> ComposerAction {
+        if isExpanded {
+            guard expandedSlots.indices.contains(index), let engine else { return .update }
+            expandedHighlight = index
+            return selectExpandedSlot(engine)
+        }
         guard let engine else {
             guard candidates.indices.contains(index) else { return .update }
             return .commit(candidates[index])
@@ -167,10 +206,11 @@ public struct Composer {
         return sentence + (engine.commitComposition() ?? "")
     }
 
-    /// 异步翻译结果回来时调用；原文已变化的过期结果直接丢弃。
-    public mutating func applyTranslation(_ text: String, for source: String) {
+    /// 异步翻译结果回来时调用；原文已变化的过期结果直接丢弃。`complete` 为 false 表示流式增量
+    public mutating func applyTranslation(_ text: String, for source: String, complete: Bool = true) {
         guard source == pendingText else { return }
         translation = .done(source: source, text: text)
+        translationComplete = complete
     }
 
     public mutating func applyTranslationFailure(_ message: String, for source: String) {
@@ -183,6 +223,9 @@ public struct Composer {
         sentence = ""
         focus = .candidates
         translation = .none
+        translationComplete = true
+        expandedSlots = []
+        expandedHighlight = 0
         engine?.clear()
     }
 
@@ -197,7 +240,7 @@ public struct Composer {
             case .escape, .up, .shiftTab:
                 focus = .candidates
                 return .update
-            case .tab, .down, .left, .right:
+            case .tab, .down, .left, .right, .expand, .nextRow:
                 return .update
             case .character, .backspace:
                 focus = .candidates
@@ -206,6 +249,10 @@ public struct Composer {
 
         if !engine.state.isComposing, !sentence.isEmpty {
             return handleSentence(key, engine: engine)
+        }
+
+        if isExpanded {
+            return handleExpanded(key, engine: engine)
         }
 
         // 空闲时全部交给 rime：字母开始输入，标点转成中文标点直接上屏
@@ -225,11 +272,14 @@ public struct Composer {
         case .right:
             moveHighlight(engine, by: 1)
             return .update
+        case .expand, .nextRow:
+            expand(engine)
+            return .update
         case .enter:
-            // 上屏待提交文本（不走 rime 的原样上屏），未覆盖的剩余拼音丢弃，与译文一致
-            let text = pendingText
+            // 回车始终上屏原始按键（拼音字母/英文），选中文用空格、数字或鼠标，符合常见输入法习惯
+            let text = rawInput
             reset()
-            return .commit(text)
+            return text.isEmpty ? .cancel : .commit(text)
         default:
             return afterEngine(engine, handled: engine.process(key), wasComposing: true)
         }
@@ -253,7 +303,7 @@ public struct Composer {
         case .tab, .down:
             focus = .translation
             return .update
-        case .up, .shiftTab, .left, .right:
+        case .up, .shiftTab, .left, .right, .expand, .nextRow:
             return .update
         case let .character(c):
             // 字母开始下一段拼音，标点由 rime 转换后追加；rime 不处理的字符（如数字）原样追加
@@ -262,6 +312,78 @@ public struct Composer {
                 return .update
             }
             return afterEngine(engine, handled: true, wasComposing: false)
+        }
+    }
+
+    // MARK: 展开网格
+
+    private mutating func expand(_ engine: any ConversionEngine) {
+        let slots = engine.collectCandidates(limit: Self.expandedLimit)
+        guard slots.count > 1 else { return }
+        expandedSlots = slots
+        expandedHighlight = min(max(engine.state.highlightedIndex, 0), slots.count - 1)
+    }
+
+    private mutating func collapseExpanded() {
+        expandedSlots = []
+        expandedHighlight = 0
+    }
+
+    private mutating func selectExpandedSlot(_ engine: any ConversionEngine) -> ComposerAction {
+        guard expandedSlots.indices.contains(expandedHighlight) else { return .update }
+        let slot = expandedSlots[expandedHighlight]
+        collapseExpanded()
+        focus = .candidates
+        engine.selectCandidate(page: slot.page, index: slot.index)
+        return afterEngine(engine, handled: true, wasComposing: true)
+    }
+
+    /// 已到最后一行时按 +：翻到下一批候选，保持在同一列
+    private mutating func advanceExpandedBatch(_ engine: any ConversionEngine) -> ComposerAction {
+        guard !engine.state.isLastPage else { return .update }
+        let column = expandedHighlight % Self.expandedColumns
+        engine.changePage(backward: false)
+        let slots = engine.collectCandidates(limit: Self.expandedLimit)
+        guard !slots.isEmpty else { return .update }
+        expandedSlots = slots
+        expandedHighlight = min(column, slots.count - 1)
+        return .update
+    }
+
+    private mutating func handleExpanded(_ key: Key, engine: any ConversionEngine) -> ComposerAction {
+        let columns = Self.expandedColumns
+        switch key {
+        case .escape:
+            collapseExpanded()
+            return .update
+        case .left:
+            expandedHighlight = max(expandedHighlight - 1, 0)
+            return .update
+        case .right:
+            expandedHighlight = min(expandedHighlight + 1, expandedSlots.count - 1)
+            return .update
+        case .up:
+            expandedHighlight = max(expandedHighlight - columns, 0)
+            return .update
+        case .down, .nextRow, .expand:
+            // 系统把 shift+= 的 shift 剥掉了，+ 与 = 无法区分：展开状态下统一当「下移一行」
+            let next = expandedHighlight + columns
+            guard next < expandedSlots.count else { return advanceExpandedBatch(engine) }
+            expandedHighlight = next
+            return .update
+        case .space, .enter:
+            return selectExpandedSlot(engine)
+        case let .character(c) where c.isNumber:
+            // 数字键选当前行，和搜狗展开页的编号一致
+            let rowStart = expandedHighlight / columns * columns
+            let target = rowStart + (Int(String(c)) ?? 0) - 1
+            guard expandedSlots.indices.contains(target) else { return .update }
+            expandedHighlight = target
+            return selectExpandedSlot(engine)
+        default:
+            // 其他按键先收起网格，再按普通输入处理（字母继续打字）
+            collapseExpanded()
+            return handlePinyin(key, engine: engine)
         }
     }
 
@@ -307,6 +429,8 @@ public struct Composer {
         }
 
         switch key {
+        case .expand, .nextRow:
+            return .passThrough
         case let .character(c):
             foreignInput.append(c)
             focus = .candidates

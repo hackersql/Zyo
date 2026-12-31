@@ -1,0 +1,71 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          # Intel 托管 runner（macos-13）已于 2025-12-04 下线，x86_64 只能在本机构建。
+          # 若想让 CI 也产出 x86_64 包，在本机注册 self-hosted runner 后解开下面两行：
+          # - runner: [self-hosted, macOS, x86_64]
+          #   arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          sw_vers
+          swift --version
+          uname -m
+
+      # Package.swift 的 systemLibrary 通过 pkg-config 找 vendor 里的 librime
+      - name: 准备 pkg-config
+        run: command -v pkg-config || brew install pkg-config
+
+      # 雾凇拼音、五笔词典、librime 由 Makefile 按固定版本下载
+      - name: 缓存 vendor
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('Makefile') }}
+
+      - name: 编译打包
+        run: make build
+
+      - name: 校验产物
+        run: |
+          test -x build/Zyo.app/Contents/MacOS/Zyo
+          echo "二进制架构：$(lipo -archs build/Zyo.app/Contents/MacOS/Zyo)"
+          echo "dylib 数量：$(ls build/Zyo.app/Contents/Frameworks/*.dylib | wc -l | tr -d ' ')"
+          echo "词库文件：$(ls build/Zyo.app/Contents/Resources/rime-data/*.dict.yaml | wc -l | tr -d ' ')"
+
+      - name: 压缩
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' build/Zyo.app/Contents/Info.plist)
+          name="Zyo-${version}-${{ matrix.arch }}"
+          ditto -c -k --keepParent build/Zyo.app "${name}.zip"
+          echo "ARTIFACT=${name}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: Zyo-*.zip
+          if-no-files-found: error

@@ -9,7 +9,6 @@ private func rimeStructSize<T>(_: T.Type) -> Int32 {
 }
 
 /// 进程级 rime 初始化与部署。部署（编译词库）在后台线程进行，完成前 isReady 为 false。
-@MainActor
 final class RimeRuntime {
     static let shared = RimeRuntime()
 
@@ -33,7 +32,7 @@ final class RimeRuntime {
             isReady = true
             return
         }
-        Task { await finishMaintenance() }
+        Task { await self.finishMaintenance() }
     }
 
     /// 命令行 `Zyo --deploy`：在前台编译词库后返回，图形安装器和 make install 调用，首次切换到字游时就不用等部署
@@ -83,10 +82,11 @@ final class RimeRuntime {
     }
 
     /// 词典文件变化后重新部署。已有 session 会被清掉，RimeEngine 下次按键时重建
+    @MainActor
     func redeploy() async {
         guard initialized else { return }
         while !isReady {
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         isReady = false
         rimeAPI.cleanup_all_sessions()
@@ -99,6 +99,7 @@ final class RimeRuntime {
     }
 
     /// 部署期间 isReady 为 false，打字时提示「词库部署中」
+    @MainActor
     private func finishMaintenance() async {
         log.info("rime 部署开始")
         await withCheckedContinuation { continuation in
@@ -122,7 +123,6 @@ final class RimeRuntime {
 }
 
 /// 每个 InputController 持有一个 rime session。
-@MainActor
 final class RimeEngine: ConversionEngine {
     private(set) var state = EngineState()
     private var session: RimeSessionId = 0
@@ -135,7 +135,7 @@ final class RimeEngine: ConversionEngine {
         session != 0 && sessionGeneration == RimeRuntime.shared.generation
     }
 
-    isolated deinit {
+    deinit {
         if ownsSession {
             _ = rimeAPI.destroy_session(session)
         }
@@ -171,6 +171,39 @@ final class RimeEngine: ConversionEngine {
     func highlightCandidate(at index: Int) {
         guard ensureSession() else { return }
         _ = rimeAPI.highlight_candidate_on_current_page(session, index)
+        refresh()
+    }
+
+    func collectCandidates(limit: Int) -> [CandidateSlot] {
+        guard ensureSession(), state.isComposing else { return [] }
+        var slots: [CandidateSlot] = []
+        var forward = 0
+        let originalHighlight = state.highlightedIndex
+        while slots.count < limit, !state.candidates.isEmpty {
+            for (index, title) in state.candidates.enumerated() where slots.count < limit {
+                slots.append(CandidateSlot(title: title, page: forward, index: index))
+            }
+            guard !state.isLastPage else { break }
+            _ = rimeAPI.change_page(session, 0)
+            forward += 1
+            refresh()
+        }
+        // 回到起点页并恢复高亮，展开只是查看，不改变输入状态
+        for _ in 0..<forward {
+            _ = rimeAPI.change_page(session, 1)
+        }
+        refresh()
+        _ = rimeAPI.highlight_candidate_on_current_page(session, originalHighlight)
+        refresh()
+        return slots
+    }
+
+    func selectCandidate(page: Int, index: Int) {
+        guard ensureSession() else { return }
+        for _ in 0..<max(page, 0) {
+            _ = rimeAPI.change_page(session, 0)
+        }
+        _ = rimeAPI.select_candidate_on_current_page(session, index)
         refresh()
     }
 
@@ -261,7 +294,7 @@ final class RimeEngine: ConversionEngine {
         case .backspace: return 0xFF08
         case .enter: return 0xFF0D
         case .escape: return 0xFF1B
-        case .tab, .shiftTab, .up, .down, .left, .right: return nil
+        case .tab, .shiftTab, .up, .down, .left, .right, .expand, .nextRow: return nil
         }
     }
 }

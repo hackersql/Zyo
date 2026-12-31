@@ -1,10 +1,8 @@
 import AppKit
 import SwiftUI
-import Translation
 import ZyoCore
 
-@MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private var window: NSWindow?
@@ -14,21 +12,28 @@ final class SettingsWindowController {
         self.window = window
         // 每次打开重建视图，确保显示的是 UserDefaults 里的最新设置
         let hosting = NSHostingController(rootView: SettingsView())
-        window.contentViewController = hosting
         // 先按 SwiftUI 内容定好尺寸再居中，否则用的是 0×0 的初始尺寸
-        window.setContentSize(hosting.view.fittingSize)
+        window.contentViewController = hosting
+        let fitting = hosting.view.fittingSize
+        window.setContentSize(fitting.height > 200 ? fitting : NSSize(width: 440, height: 620))
         // 不用 center()：它会刻意放在中心偏上的位置
         if let visible = NSScreen.main?.visibleFrame {
             let size = window.frame.size
             window.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2))
         }
-        // 从输入法菜单打开时前台是别的 App：协作式的 NSApp.activate() 会被拒绝（窗口显示了但不是 key），
-        // 所以等菜单收起后用 ignoringOtherApps 强制激活；orderFrontRegardless 兜底保证窗口在最前
+        // 从输入法菜单打开时前台是别的 App，而输入法是 LSUIElement 后台进程：
+        // 不切换激活策略的话窗口拿不到键盘焦点，文本域里的 ⌘A/⌘C/⌘V 全部失效
+        NSApp.setActivationPolicy(.regular)
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.orderFrontRegardless()
         }
+    }
+
+    /// 关闭设置后回到后台输入法形态，不留 Dock 图标
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
     }
 
     private func makeWindow() -> NSWindow {
@@ -39,6 +44,7 @@ final class SettingsWindowController {
             defer: true
         )
         window.title = "字游设置"
+        window.delegate = self
         // 标题栏透明，毛玻璃背景延伸到标题栏下面
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
@@ -80,9 +86,9 @@ private struct IconLabel: View {
         } icon: {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundColor(.white)
                 .frame(width: 22, height: 22)
-                .background(color.gradient, in: RoundedRectangle(cornerRadius: 6))
+                .background(color, in: RoundedRectangle(cornerRadius: 6))
         }
     }
 }
@@ -100,125 +106,177 @@ private struct KeyCaps: View {
             ForEach(keys, id: \.self) { key in
                 Text(key)
                     .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(.primary)
+                    .foregroundColor(.primary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator))
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(0.15)))
             }
         }
     }
 }
 
 private struct SettingsView: View {
-    private enum PackStatus {
-        case checking, installed, missing, downloading
+    private enum Connection {
+        case unknown, checking, ok(String), failed(String)
     }
 
     @State private var schemeID = Preferences.schemeID
     @State private var buffersSentence = Preferences.buffersSentence
     @State private var foreignLanguage = Preferences.foreignLanguage
-    @State private var packStatus = PackStatus.checking
-    @State private var downloadConfiguration: TranslationSession.Configuration?
-    @State private var missingLanguages: (source: Locale.Language, target: Locale.Language)?
+    @State private var endpoint = Preferences.translatorEndpoint
+    @State private var model = Preferences.translatorModel
+    @State private var models: [String] = []
+    @State private var apiKey = Preferences.translatorAPIKey
+    @State private var connection = Connection.unknown
 
     var body: some View {
-        Form {
-            Section {
-                Picker(selection: $schemeID) {
-                    ForEach(Preferences.schemes, id: \.id) { scheme in
-                        Text(scheme.name).tag(scheme.id)
-                    }
-                } label: {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("输入方案").font(.headline)
+                HStack {
                     IconLabel("中文输入", symbol: "keyboard", color: .blue)
+                    Spacer()
+                    Picker("", selection: $schemeID) {
+                        ForEach(Preferences.schemes, id: \.id) { scheme in
+                            Text(scheme.name).tag(scheme.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .onChange(of: schemeID) { id in Preferences.schemeID = id }
                 }
-                .onChange(of: schemeID) { _, id in Preferences.schemeID = id }
                 Toggle(isOn: $buffersSentence) {
                     IconLabel("整句翻译", symbol: "text.append", color: .purple)
                 }
-                .onChange(of: buffersSentence) { _, on in Preferences.buffersSentence = on }
-            } header: {
-                Text("输入方案")
+                .onChange(of: buffersSentence) { on in Preferences.buffersSentence = on }
             }
 
-            Section {
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("翻译").font(.headline)
                 HStack {
-                    Picker("外语", selection: $foreignLanguage) {
+                    IconLabel("外语", symbol: "globe", color: .green)
+                    Spacer()
+                    Picker("", selection: $foreignLanguage) {
                         ForEach(Preferences.foreignLanguages, id: \.self) { code in
                             Text(Preferences.languageName(code)).tag(code)
                         }
                     }
                     .labelsHidden()
                     .fixedSize()
-                    .onChange(of: foreignLanguage) { _, code in Preferences.foreignLanguage = code }
-                    Spacer()
-                    packStatusView
+                    .onChange(of: foreignLanguage) { code in Preferences.foreignLanguage = code }
                 }
-            } header: {
-                Text("翻译语言")
+                HStack {
+                    IconLabel("翻译服务", symbol: "server.rack", color: .orange)
+                    Spacer()
+                    TextField("http://127.0.0.1:8080", text: $endpoint)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                        .onChange(of: endpoint) { value in Preferences.translatorEndpoint = value }
+                    Button("检查") { Task { await checkConnection() } }
+                }
+                HStack {
+                    IconLabel("模型", symbol: "cpu", color: .gray)
+                    Spacer()
+                    Picker("", selection: $model) {
+                        Text("自动探测").tag("")
+                        if !model.isEmpty, !models.contains(model) { Text(model).tag(model) }
+                        ForEach(models, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 268)
+                    .onChange(of: model) { value in Preferences.translatorModel = value }
+                }
+                HStack {
+                    IconLabel("API Key", symbol: "key", color: .yellow)
+                    Spacer()
+                    SecureField("本地服务留空", text: $apiKey)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 268)
+                        .onChange(of: apiKey) { value in Preferences.translatorAPIKey = value }
+                }
+                HStack(spacing: 6) {
+                    Text(statusText)
+                        .font(.caption)
+                        .foregroundColor(connectionColor)
+                    if case .checking = connection {
+                        ProgressView().controlSize(.small)
+                    }
+                    Spacer()
+                }
+                Text("支持任意 OpenAI 兼容接口：本地 llama.cpp（llama-server -m 模型.gguf --port 8080）、"
+                     + "DeepSeek（https://api.deepseek.com，模型 deepseek-chat）等。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("快捷键") {
-                LabeledContent("切换方向") { KeyCaps(["⇧ Shift"]) }
-                LabeledContent("切换 ABC") { KeyCaps(["⇪ Caps Lock"]) }
-                LabeledContent("切换译文") { KeyCaps(["↓", "Tab"]) }
-                LabeledContent("切换高亮") { KeyCaps(["←", "→"]) }
-                LabeledContent("翻页") { KeyCaps(["-", "="]) }
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("快捷键").font(.headline)
+                shortcutRow("切换方向", ["⇧ Shift"])
+                shortcutRow("切换 ABC", ["⇪ Caps Lock"])
+                shortcutRow("切换译文", ["↓", "Tab"])
+                shortcutRow("切换高亮", ["←", "→"])
+                shortcutRow("翻页", ["-", "="])
             }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .padding(20)
+        .frame(width: 440)
+        // 两轴都按内容撑开，否则窗口高度按 0 算，下面几行会被裁掉
+        .fixedSize()
         .background(WindowBlur().ignoresSafeArea())
-        .frame(width: 420)
-        .fixedSize(horizontal: false, vertical: true)
-        .task(id: foreignLanguage) { await refreshPackStatus() }
-        .translationTask(downloadConfiguration) { session in
-            // prepareTranslation 会弹出系统的语言包下载确认
-            do {
-                try await session.prepareTranslation()
-            } catch {
-                log.error("下载语言包失败: \(error.localizedDescription, privacy: .public)")
-                return await refreshPackStatus()
+        .task { if shouldAutoCheck { await checkConnection() } }
+    }
+
+    private func shortcutRow(_ title: String, _ keys: [String]) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            KeyCaps(keys)
+        }
+    }
+
+    private var statusText: String {
+        switch connection {
+        case .unknown: return "尚未检查"
+        case .checking: return "正在连接…"
+        case let .ok(model): return "已连接 · \(model)"
+        case let .failed(reason): return reason
+        }
+    }
+
+    private var connectionColor: Color {
+        switch connection {
+        case .ok: return .green
+        case .failed: return .red
+        default: return .secondary
+        }
+    }
+
+    private func checkConnection() async {
+        connection = .checking
+        do {
+            models = (try? await LocalTranslator.shared.availableModels()) ?? []
+            let detected = try await LocalTranslator.shared.probe()
+            // 自动探测到的模型名回填到输入框，不然只有状态行能看到
+            if model.isEmpty {
+                model = detected
+                Preferences.translatorModel = detected
             }
-            let downloaded = downloadConfiguration
-            await refreshPackStatus()
-            // 非拉丁外语可能要下两组（中→外、英→中），装好一组后接着下另一组
-            if let missing = missingLanguages,
-               missing.source != downloaded?.source || missing.target != downloaded?.target {
-                startDownload()
-            }
+            connection = .ok(detected)
+        } catch {
+            log.error("翻译服务检查失败: \(error.localizedDescription, privacy: .public)")
+            connection = .failed(error.localizedDescription)
         }
     }
 
-    @ViewBuilder
-    private var packStatusView: some View {
-        switch packStatus {
-        case .checking:
-            ProgressView().controlSize(.small)
-        case .installed:
-            Label("已下载", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        case .downloading:
-            ProgressView().controlSize(.small)
-        case .missing:
-            Button("下载") { startDownload() }
-        }
-    }
-
-    /// 下载第一个未安装的语言对
-    private func startDownload() {
-        guard let (source, target) = missingLanguages else { return }
-        packStatus = .downloading
-        if downloadConfiguration?.source == source, downloadConfiguration?.target == target {
-            downloadConfiguration?.invalidate()
-        } else {
-            downloadConfiguration = TranslationSession.Configuration(source: source, target: target)
-        }
-    }
-
-    @MainActor
-    private func refreshPackStatus() async {
-        packStatus = .checking
-        missingLanguages = await AppleTranslator.shared.missingLanguages(foreign: foreignLanguage)
-        packStatus = missingLanguages == nil ? .installed : .missing
+    /// 没填 Key 又指向外部地址时不自动探测，避免一打开设置就报未连接
+    private var shouldAutoCheck: Bool {
+        if !apiKey.isEmpty { return true }
+        return endpoint.contains("127.0.0.1") || endpoint.contains("localhost")
     }
 }

@@ -3,7 +3,6 @@ import Foundation
 
 /// 后台每天自动更新雾凇的中文词典（cn_dicts），没有界面。只换词典、不换方案和 lua，方案跟随 App 版本，避免兼容问题。
 /// 新词典放在 rime 用户目录的 cn_dicts/，rime 优先读用户目录，从而覆盖 App 自带的同名文件。
-@MainActor
 final class DictionaryUpdater {
     static let shared = DictionaryUpdater()
 
@@ -48,6 +47,7 @@ final class DictionaryUpdater {
         Task { await update() }
     }
 
+    @MainActor
     private func update() async {
         isUpdating = true
         defer { isUpdating = false }
@@ -165,11 +165,11 @@ private enum UpdateError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case let .http(code): "服务器返回 \(code)"
-        case .assetMissing: "发布中没有 cn_dicts.zip"
-        case .digestMismatch: "下载的文件校验失败"
-        case .unzipFailed: "解压失败"
-        case let .fileMissing(name): "词典缺少 \(name)"
+        case let .http(code): return "服务器返回 \(code)"
+        case .assetMissing: return "发布中没有 cn_dicts.zip"
+        case .digestMismatch: return "下载的文件校验失败"
+        case .unzipFailed: return "解压失败"
+        case let .fileMissing(name): return "词典缺少 \(name)"
         }
     }
 }

@@ -13,10 +13,11 @@ struct CandidatePanelModel {
     var badge: String?
     /// 提示（flash）不响应悬停和点击
     var interactive = true
+    /// 搜狗式多行选词页
+    var expanded = false
 }
 
 /// 全局唯一的候选窗，不抢焦点；点击通过回调交给当前激活的 InputController。
-@MainActor
 final class CandidatePanel {
     static let shared = CandidatePanel()
 
@@ -24,7 +25,9 @@ final class CandidatePanel {
     var onCommitTranslation: (() -> Void)?
 
     private let panel: NSPanel
-    private let glass = NSGlassEffectView()
+    /// macOS 12 没有 NSGlassEffectView；毛玻璃的 behindWindow 合成裁不出圆角，还容易和子视图尺寸对不上，
+    /// 所以用带圆角的 layer 背景，尺寸完全由窗口决定
+    private let background = BubbleView()
     private let view = CandidateView()
     private var flashHideTask: Task<Void, Never>?
 
@@ -42,9 +45,8 @@ final class CandidatePanel {
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
-        view.autoresizingMask = [.width, .height]
-        glass.contentView = view
-        panel.contentView = glass
+        background.addSubview(view)
+        panel.contentView = background
 
         view.onSelectCandidate = { [weak self] in self?.onSelectCandidate?($0) }
         view.onCommitTranslation = { [weak self] in self?.onCommitTranslation?() }
@@ -64,8 +66,10 @@ final class CandidatePanel {
         }
         origin.x = min(max(origin.x, visible.minX), visible.maxX - size.width)
 
-        glass.cornerRadius = view.cornerRadius
+        background.cornerRadius = view.cornerRadius
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        // 窗口尺寸定下来之后再排版，避免 autoresizing 按旧尺寸算错、把译文裁掉
+        background.layoutSubtreeIfNeeded()
         panel.invalidateShadow()
         panel.orderFrontRegardless()
     }
@@ -86,8 +90,8 @@ final class CandidatePanel {
             ),
             cursorRect: cursorRect
         )
-        flashHideTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+        flashHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             self?.panel.orderOut(nil)
         }
@@ -120,11 +124,11 @@ private final class CandidateView: NSView {
         didSet { if hovered != oldValue { needsDisplay = true } }
     }
 
-    private let padding: CGFloat = 3
-    private let itemPadX: CGFloat = 6
-    private let itemPadY: CGFloat = 2
+    private let padding: CGFloat = 6
+    private let itemPadX: CGFloat = 9
+    private let itemPadY: CGFloat = 3
     /// 两行时窗口的圆角；只有一行时做成胶囊形
-    private let multiRowCornerRadius: CGFloat = 15
+    private let multiRowCornerRadius: CGFloat = 12
     /// 候选行与译文行之间分隔线上下各留的间距
     private let separatorGap: CGFloat = 2
     private let maxTranslationWidth: CGFloat = 520
@@ -143,21 +147,27 @@ private final class CandidateView: NSView {
 
     // MARK: 布局
 
-    private func candidateString(_ index: Int, active: Bool) -> NSAttributedString {
+    private func candidateString(_ index: Int, active: Bool, showIndex: Bool = true) -> NSAttributedString {
+        // 隐藏编号时用透明色而不是删掉，保持各行文字左对齐（和搜狗展开页一致）
+        let numberColor: NSColor = active ? indexColor : (showIndex ? .secondaryLabelColor : .clear)
         let text = NSMutableAttributedString(
             string: "\(index + 1)",
             attributes: [
                 .font: indexFont,
-                .foregroundColor: active ? NSColor.white.withAlphaComponent(0.8) : NSColor.secondaryLabelColor,
+                .foregroundColor: numberColor,
                 .kern: indexGap,
             ]
         )
         text.append(NSAttributedString(
             string: model.candidates[index],
-            attributes: [.font: candidateFont, .foregroundColor: active ? NSColor.white : NSColor.labelColor]
+            attributes: [.font: candidateFont, .foregroundColor: active ? titleColor : NSColor.labelColor]
         ))
         return text
     }
+
+    /// 展开页沿用搜狗的「淡粉底 + 红字编号」，单行时仍是主色胶囊 + 白字
+    private var indexColor: NSColor { model.expanded ? .systemRed : NSColor.white.withAlphaComponent(0.8) }
+    private var titleColor: NSColor { model.expanded ? .labelColor : .white }
 
     private func translationString() -> NSAttributedString {
         let active = model.focus == .translation
@@ -170,12 +180,37 @@ private final class CandidateView: NSView {
         candidateRects = []
         var x = padding
         var rowHeight: CGFloat = 0
-        for index in model.candidates.indices {
-            let size = candidateString(index, active: false).size()
-            let rect = NSRect(x: x, y: padding, width: ceil(size.width) + itemPadX * 2, height: ceil(size.height) + itemPadY * 2)
-            candidateRects.append(rect)
-            x = rect.maxX
-            rowHeight = max(rowHeight, rect.height)
+        if model.expanded, !model.candidates.isEmpty {
+            let columns = 5
+            var cellWidth: CGFloat = 0
+            var cellHeight: CGFloat = 0
+            for index in model.candidates.indices {
+                let size = candidateString(index, active: false).size()
+                cellWidth = max(cellWidth, ceil(size.width))
+                cellHeight = max(cellHeight, ceil(size.height))
+            }
+            let itemWidth = cellWidth + itemPadX * 2
+            let itemHeight = cellHeight + itemPadY * 2 + 2
+            for index in model.candidates.indices {
+                let row = index / columns
+                let column = index % columns
+                candidateRects.append(NSRect(
+                    x: padding + CGFloat(column) * itemWidth,
+                    y: padding + CGFloat(row) * itemHeight,
+                    width: itemWidth,
+                    height: itemHeight
+                ))
+                rowHeight = max(rowHeight, itemHeight)
+            }
+            x = padding + CGFloat(min(model.candidates.count, columns)) * itemWidth
+        } else {
+            for index in model.candidates.indices {
+                let size = candidateString(index, active: false).size()
+                let rect = NSRect(x: x, y: padding, width: ceil(size.width) + itemPadX * 2, height: ceil(size.height) + itemPadY * 2)
+                candidateRects.append(rect)
+                x = rect.maxX
+                rowHeight = max(rowHeight, rect.height)
+            }
         }
 
         let candidateRowWidth = x - padding
@@ -197,7 +232,7 @@ private final class CandidateView: NSView {
         // 只有图标时做成正圆
         let rowWidth = max(symbolWidth + textWidth + itemPadX * 2, textHeight + itemPadY * 2)
         // 只有提示文字（flash）时没有候选行，也就不画分隔线
-        separatorY = candidateRects.isEmpty ? nil : padding + rowHeight + separatorGap
+        separatorY = candidateRects.map(\.maxY).max().map { $0 + separatorGap }
         translationRect = NSRect(
             x: padding,
             y: separatorY.map { $0 + 1 + separatorGap } ?? padding,
@@ -217,18 +252,31 @@ private final class CandidateView: NSView {
             let highlighted = index == model.highlightedIndex
             let active = highlighted && model.focus == .candidates
             if highlighted {
-                (active ? NSColor.controlAccentColor : NSColor.unemphasizedSelectedContentBackgroundColor).setFill()
+                let fill: NSColor
+                if !active {
+                    fill = NSColor.unemphasizedSelectedContentBackgroundColor
+                } else if model.expanded {
+                    fill = NSColor.systemRed.withAlphaComponent(0.1)
+                } else {
+                    fill = NSColor.controlAccentColor
+                }
+                fill.setFill()
                 Self.capsule(rect).fill()
             } else if hovered == .candidate(index) {
                 NSColor.labelColor.withAlphaComponent(0.08).setFill()
                 Self.capsule(rect).fill()
             }
-            candidateString(index, active: active).draw(at: NSPoint(x: rect.minX + itemPadX, y: rect.minY + itemPadY))
+            let showIndex = !model.expanded || (index / 5) == (model.highlightedIndex / 5)
+            candidateString(index, active: active, showIndex: showIndex)
+                .draw(at: NSPoint(x: rect.minX + itemPadX, y: rect.minY + itemPadY))
         }
 
         if let separatorY {
-            NSColor.separatorColor.withAlphaComponent(0.5).setFill()
-            NSRect(x: padding + itemPadX, y: separatorY, width: bounds.width - (padding + itemPadX) * 2, height: 1).fill()
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            NSRect(
+                x: padding + itemPadX, y: separatorY,
+                width: bounds.width - (padding + itemPadX) * 2, height: 1
+            ).fill()
         }
 
         if model.focus == .translation {
@@ -305,5 +353,32 @@ private final class CandidateView: NSView {
         case .translation: onCommitTranslation?()
         case nil: break
         }
+    }
+}
+
+/// 候选窗底板：圆角 + 半透明底色。子视图始终铺满自身，避免窗口和子视图尺寸不同步把内容裁掉
+private final class BubbleView: NSView {
+    var cornerRadius: CGFloat = 0 {
+        didSet { apply() }
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func layout() {
+        super.layout()
+        subviews.forEach { $0.frame = bounds }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        apply()
+    }
+
+    private func apply() {
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.98).cgColor
+        needsLayout = true
     }
 }

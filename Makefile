@@ -3,11 +3,6 @@ APP         := build/$(APP_NAME).app
 # 装在 ~/Library 的输入法在安全输入（Secure Input）打开时会被系统置灰，必须装到 /Library
 INSTALL_DIR := /Library/Input Methods
 OLD_INSTALL_DIR := $(HOME)/Library/Input Methods
-# CLT 27.0（2026-10）的 SDK 把 SwiftUI @State 改成宏，却没带 SwiftUIMacros 插件，编译失败；暂用 26.5 SDK（CLT 27.2 仍未修复，2026-11-05 验证）
-SDK_26_5    := /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
-ifneq ($(wildcard $(SDK_26_5)),)
-export SDKROOT ?= $(SDK_26_5)
-endif
 LSREGISTER  := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 # 雾凇拼音固定版本，升级时改这里后执行 make clean-vendor build
 RIME_ICE_REV := da1fbe602e38f26db846fa10120ee64c2b0324c0
@@ -25,20 +20,16 @@ WUBI98       := vendor/rime-wubi98
 # 新世纪五笔（byujiang/wubi06_rime，GPL-3.0）：只取词典，方案用 Resources/rime/wubi06.schema.yaml
 WUBI06_REV   := fc1cedbb21cde3ca160ce291888fa70697720ab3
 WUBI06       := vendor/rime-wubi06
-# librime 官方发布版（依赖已静态链接，最低 macOS 10.15），只给 make dist 用；Homebrew 版只支持打包机的系统版本
+# librime 官方发布版（依赖已静态链接，最低 macOS 10.15，universal）
 LIBRIME_URL := https://github.com/rime/librime/releases/download/1.17.0/rime-33e7814-macOS-universal.tar.bz2
 LIBRIME_SHA := 11d8dc663c6ec06d5ccb6111ba664a9e7b631b703ac6acd07cffbac664021850
 LIBRIME     := vendor/librime-macos
-CLT_DEV     := /Library/Developer/CommandLineTools/Library/Developer
-# 只装了 Command Line Tools 时，Swift Testing 不在默认搜索路径
-TEST_FLAGS  := -Xswiftc -F$(CLT_DEV)/Frameworks -Xlinker -F$(CLT_DEV)/Frameworks \
-               -Xlinker -rpath -Xlinker $(CLT_DEV)/Frameworks -Xlinker -rpath -Xlinker $(CLT_DEV)/usr/lib \
-               -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+# CRime 通过 pkg-config 找 vendor 里的 librime，不再依赖 Homebrew 安装
+export PKG_CONFIG_PATH := $(CURDIR)/$(LIBRIME)/lib/pkgconfig
 
 VERSION     := $(shell /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
-INSTALLER   := build/dist/安装字游.app
 
-.PHONY: build install dist uninstall log test clean clean-vendor
+.PHONY: build install restart uninstall log clean clean-vendor
 
 $(RIME_ICE):
 	mkdir -p vendor
@@ -68,8 +59,15 @@ $(LIBRIME):
 	echo "$(LIBRIME_SHA)  $@.tar.bz2" | shasum -a 256 -c -
 	rm -rf $@.tmp && mkdir -p $@.tmp && tar xjf $@.tar.bz2 -C $@.tmp
 	mv $@.tmp/dist $@ && rm -rf $@.tmp $@.tar.bz2
+	@# 官方包里的 rime.pc 指向 CI 构建路径，改成本地 vendor 路径
+	sed -i '' \
+		-e 's|^prefix=.*|prefix=$(CURDIR)/$(LIBRIME)|' \
+		-e 's|^exec_prefix=.*|exec_prefix=$${prefix}|' \
+		-e 's|^libdir=.*|libdir=$${prefix}/lib|' \
+		-e 's|^includedir=.*|includedir=$${prefix}/include|' \
+		$(LIBRIME)/lib/pkgconfig/rime.pc
 
-build: $(RIME_ICE) $(WUBI) $(WUBI98) $(WUBI06)
+build: $(RIME_ICE) $(WUBI) $(WUBI98) $(WUBI06) $(LIBRIME)
 	swift build -c release
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
@@ -89,7 +87,8 @@ build: $(RIME_ICE) $(WUBI) $(WUBI98) $(WUBI06)
 	cp $(WUBI98)/wubi98.dict.yaml $(APP)/Contents/Resources/rime-data/
 	cp $(WUBI06)/dicts/wubi06.dict.yaml Resources/rime/wubi06.schema.yaml $(APP)/Contents/Resources/rime-data/
 	cp $(WUBI06)/LICENSE $(APP)/Contents/Resources/rime-data/wubi06.LICENSE
-	codesign --force --sign - $(APP)
+	@# 把 librime 及其插件打进 App，改成 @rpath 引用并重新签名
+	Scripts/bundle_dylibs.sh $(APP) $(LIBRIME)/lib
 
 install: build
 	-killall $(APP_NAME) 2>/dev/null
@@ -97,28 +96,15 @@ install: build
 	sudo mkdir -p "$(INSTALL_DIR)"
 	sudo cp -R $(APP) "$(INSTALL_DIR)/"
 	rm -rf "$(OLD_INSTALL_DIR)/$(APP_NAME).app"
-	@# 卸载后再装到同一路径时 LaunchServices 仍记着 App 已删除，系统启动不了字游，重新登记（同安装器的 LSRegisterURL）
+	@# 卸载后再装到同一路径时 LaunchServices 仍记着 App 已删除，系统启动不了字游，重新登记
 	$(LSREGISTER) -f "$(INSTALL_DIR)/$(APP_NAME).app"
 	swift Scripts/register.swift "$(INSTALL_DIR)/$(APP_NAME).app"
-	@# 预先编译词库，首次切换到输入法时无需等待部署；与图形安装器相同
+	@# 预先编译词库，首次切换到输入法时无需等待部署
 	"$(INSTALL_DIR)/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)" --deploy
 
-# 给没装 Homebrew 的同事用：官方 librime 打包进 App，放进图形安装器（安装字游.app），zip 里只有这一个 App
-dist: build $(LIBRIME)
-	rm -rf build/dist
-	mkdir -p "$(INSTALLER)/Contents/MacOS" "$(INSTALLER)/Contents/Resources"
-	cp -R $(APP) "$(INSTALLER)/Contents/Resources/"
-	Scripts/bundle_dylibs.sh "$(INSTALLER)/Contents/Resources/$(APP_NAME).app" $(LIBRIME)/lib
-	cp .build/release/ZyoInstaller "$(INSTALLER)/Contents/MacOS/"
-	cp Resources/Installer/Info.plist "$(INSTALLER)/Contents/"
-	/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(VERSION)" \
-		-c "Add :CFBundleVersion string $(VERSION)" "$(INSTALLER)/Contents/Info.plist"
-	cp Resources/AppIcon.icns "$(INSTALLER)/Contents/Resources/"
-	@# 吉祥物按安装状态换表情，显示为 140pt，512px 足够
-	cp design/ziyou/png/face-*.png "$(INSTALLER)/Contents/Resources/"
-	codesign --force --sign - "$(INSTALLER)"
-	ditto -c -k --norsrc --keepParent "$(INSTALLER)" build/$(APP_NAME)-$(VERSION).zip
-	@echo "已生成 build/$(APP_NAME)-$(VERSION).zip"
+# 重装后重启输入法并校验进程加载的是新二进制（详见 Scripts/restart.sh）
+restart:
+	Scripts/restart.sh
 
 uninstall:
 	-killall $(APP_NAME) 2>/dev/null
@@ -127,9 +113,6 @@ uninstall:
 
 log:
 	log stream --level debug --predicate 'subsystem == "com.owen.inputmethod.Zyo"'
-
-test:
-	swift test $(TEST_FLAGS)
 
 clean:
 	rm -rf .build build

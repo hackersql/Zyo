@@ -2,8 +2,7 @@ import AppKit
 import InputMethodKit
 import ZyoCore
 
-/// IMKit 在主线程回调，但 SDK 未标注 actor 隔离，所以覆写方法标 nonisolated 再断言回主线程。
-@MainActor
+/// IMKit 在主线程回调，类内状态都只在主线程访问。
 @objc(ZyoInputController)
 final class InputController: IMKInputController {
     private static let notFound = NSRange(location: NSNotFound, length: 0)
@@ -11,7 +10,8 @@ final class InputController: IMKInputController {
     private lazy var rimeEngine = RimeEngine()
     private lazy var composer = makeComposer(for: Self.direction)
     private lazy var translation = makeTranslationScheduler()
-    private var languagePackMissing = false
+    /// 翻译服务连不上，点选译文时打开设置窗口引导配置
+    private var needsTranslatorSetup = false
 
     /// 翻译方向在所有输入会话间共享，不持久化，进程重启后回到中→外
     private static var direction: Direction = .chineseToForeign
@@ -23,54 +23,45 @@ final class InputController: IMKInputController {
 
     // MARK: IMKit 回调
 
-    nonisolated override func recognizedEvents(_ sender: Any!) -> Int {
+    override func recognizedEvents(_ sender: Any!) -> Int {
         Int(NSEvent.EventTypeMask([.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]).rawValue)
     }
 
-    nonisolated override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        MainActor.assumeIsolated {
-            switch event?.type {
-            case .flagsChanged:
-                return handleFlagsChanged(event, client: sender as? IMKTextInput)
-            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-                // 按住 Shift 点鼠标（Shift+点击选区）不算单按 Shift
-                shiftPressedAt = nil
-                return false
-            default:
-                return handleKeyDown(event, client: sender as? IMKTextInput)
-            }
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        switch event?.type {
+        case .flagsChanged:
+            return handleFlagsChanged(event, client: sender as? IMKTextInput)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            // 按住 Shift 点鼠标（Shift+点击选区）不算单按 Shift
+            shiftPressedAt = nil
+            return false
+        default:
+            return handleKeyDown(event, client: sender as? IMKTextInput)
         }
     }
 
-    nonisolated override func commitComposition(_ sender: Any!) {
-        MainActor.assumeIsolated {
-            guard composer.isComposing, let client = sender as? IMKTextInput else { return reset() }
-            commit(composer.forceCommitText(), to: client)
-        }
+    override func commitComposition(_ sender: Any!) {
+        guard composer.isComposing, let client = sender as? IMKTextInput else { return reset() }
+        commit(composer.forceCommitText(), to: client)
     }
 
-    nonisolated override func activateServer(_ sender: Any!) {
+    override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
-        MainActor.assumeIsolated {
-            syncSettings()
-            DictionaryUpdater.shared.updateIfDue()
-            // 激活期间客户端在同步等待 activateServer 返回，此时查询光标位置会互等卡死，推迟到返回之后
-            if let notice = DictionaryUpdater.shared.takeNotice(), let client = sender as? IMKTextInput {
-                Task { @MainActor in
-                    panel.flash(notice, symbol: "books.vertical", cursorRect: cursorRect(of: client))
-                }
+        syncSettings()
+        DictionaryUpdater.shared.updateIfDue()
+        // 激活期间客户端在同步等待 activateServer 返回，此时查询光标位置会互等卡死，推迟到返回之后
+        if let notice = DictionaryUpdater.shared.takeNotice(), let client = sender as? IMKTextInput {
+            Task { @MainActor in
+                panel.flash(notice, symbol: "books.vertical", cursorRect: cursorRect(of: client))
             }
         }
     }
 
-    nonisolated override func menu() -> NSMenu! {
-        // NSMenu 不是 Sendable，不能直接作为 assumeIsolated 的返回值
-        nonisolated(unsafe) var menu: NSMenu?
-        MainActor.assumeIsolated { menu = buildMenu() }
-        return menu
+    override func menu() -> NSMenu! {
+        buildMenu()
     }
 
-    nonisolated override func deactivateServer(_ sender: Any!) {
+    override func deactivateServer(_ sender: Any!) {
         // commitComposition 无论是否在输入都会 reset
         commitComposition(sender)
         super.deactivateServer(sender)
@@ -119,9 +110,9 @@ final class InputController: IMKInputController {
     /// 方向提示只显示当前在打的语言：中→外显示「中」，外→中显示外语名首字（英、法…）
     private static func badge(for direction: Direction) -> String {
         switch direction {
-        case .chineseToForeign: "中"
+        case .chineseToForeign: return "中"
         case .foreignToChinese:
-            String(Preferences.languageName(Preferences.inputLanguage(for: Preferences.foreignLanguage)).prefix(1))
+            return String(Preferences.languageName(Preferences.inputLanguage(for: Preferences.foreignLanguage)).prefix(1))
         }
     }
 
@@ -164,6 +155,8 @@ final class InputController: IMKInputController {
         case 49: return .space
         case 51: return .backspace
         case 53: return .escape
+        // =/+ 键：Shift 时是 +（下移一行），否则是 =（展开/收起）
+        case 24: return shift ? .nextRow : .expand
         case 123: return .left
         case 124: return .right
         case 125: return .down
@@ -174,6 +167,9 @@ final class InputController: IMKInputController {
                   // Forward Delete、Home、F1 等功能键的字符在私有区 U+F700–U+F8FF，不是可输入字符
                   !c.unicodeScalars.contains(where: { (0xF700...0xF8FF).contains($0.value) })
             else { return nil }
+            // + 下移一行（搜狗习惯），= 展开/收起候选网格
+            if c == "+" { return .nextRow }
+            if c == "=" { return .expand }
             return .character(c)
         }
     }
@@ -208,7 +204,8 @@ final class InputController: IMKInputController {
     private func commitTranslation(_ client: IMKTextInput) {
         // 没有可翻译的内容（如拼音没有候选）时不上屏，否则会插入空串并丢掉输入
         guard !composer.pendingText.isEmpty else { return NSSound.beep() }
-        if let text = composer.freshTranslation {
+        // 流式译文还没输出完时继续等，避免上屏半句
+        if composer.translationComplete, let text = composer.freshTranslation {
             return commit(text, to: client)
         }
         // 上次失败了就重新请求一次：偶发失败可以恢复，语言包刚装好也能直接用；仍失败时由 didTranslate 处理
@@ -217,9 +214,15 @@ final class InputController: IMKInputController {
         )
     }
 
-    /// 语言包缺失时打开设置窗口引导下载，其他错误只提示音
+    /// 流式增量译文：只刷新界面，绝不触发上屏
+    private func didReceivePartial(_ text: String, for source: String) {
+        composer.applyTranslation(text, for: source, complete: false)
+        if let client = client() { render(client) }
+    }
+
+    /// 翻译服务连不上时打开设置窗口引导配置，其他错误只提示音
     private func translationUnavailable() {
-        if languagePackMissing {
+        if needsTranslatorSetup {
             SettingsWindowController.shared.show()
         } else {
             NSSound.beep()
@@ -235,9 +238,12 @@ final class InputController: IMKInputController {
     // MARK: 翻译
 
     private func makeTranslationScheduler() -> TranslationScheduler {
-        let scheduler = TranslationScheduler(translator: AppleTranslator.shared)
+        let scheduler = TranslationScheduler(translator: LocalTranslator.shared)
         scheduler.onResult = { [weak self] result, source, cached in
             self?.didTranslate(result, for: source, cached: cached)
+        }
+        scheduler.onPartial = { [weak self] text, source in
+            self?.didReceivePartial(text, for: source)
         }
         scheduler.onCommitTimeout = { NSSound.beep() }
         return scheduler
@@ -245,15 +251,15 @@ final class InputController: IMKInputController {
 
     /// 写入译文；正在等译文上屏时直接上屏。缓存命中（同步给出）时不渲染，由调用方渲染
     private func didTranslate(_ result: Result<String, Error>, for source: String, cached: Bool) {
-        languagePackMissing = false
+        needsTranslatorSetup = false
         switch result {
         case let .success(text):
             composer.applyTranslation(text, for: source)
         case let .failure(error):
-            languagePackMissing = error is TranslatorError
+            needsTranslatorSetup = error is TranslatorError
             log.error("翻译失败: \(error.localizedDescription, privacy: .public)")
             // 系统错误描述可能是英文长句，译文行只显示简短提示，详情看日志
-            let message = languagePackMissing ? error.localizedDescription : "翻译失败 · 按 ↓ 回车重试"
+            let message = needsTranslatorSetup ? error.localizedDescription : "翻译失败 · 按 ↓ 回车重试"
             composer.applyTranslationFailure(message, for: source)
         }
 
@@ -313,6 +319,7 @@ final class InputController: IMKInputController {
             highlightedIndex: composer.highlightedIndex,
             focus: composer.focus
         )
+        model.expanded = composer.isExpanded
         if let text = composer.freshTranslation {
             model.translation = text
             model.translationDimmed = false
