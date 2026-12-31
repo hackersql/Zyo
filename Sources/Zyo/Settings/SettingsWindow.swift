@@ -123,6 +123,7 @@ private struct SettingsView: View {
 
     @State private var schemeID = Preferences.schemeID
     @State private var buffersSentence = Preferences.buffersSentence
+    @State private var candidateSizeID = Preferences.candidateSizeID
     @State private var foreignLanguage = Preferences.foreignLanguage
     @State private var endpoint = Preferences.translatorEndpoint
     @State private var model = Preferences.translatorModel
@@ -146,6 +147,14 @@ private struct SettingsView: View {
                     .fixedSize()
                     .onChange(of: schemeID) { id in Preferences.schemeID = id }
                 }
+                Picker(selection: $candidateSizeID) {
+                    ForEach(Preferences.candidateSizes, id: \.id) { size in
+                        Text(size.name).tag(size.id)
+                    }
+                } label: {
+                    IconLabel("候选窗大小", symbol: "textformat.size", color: .orange)
+                }
+                .onChange(of: candidateSizeID) { id in Preferences.candidateSizeID = id }
                 Toggle(isOn: $buffersSentence) {
                     IconLabel("整句翻译", symbol: "text.append", color: .purple)
                 }

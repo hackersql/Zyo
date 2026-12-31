@@ -6,6 +6,13 @@ struct PinyinScheme {
     let name: String
 }
 
+struct CandidateSize {
+    let id: String
+    let name: String
+    /// 相对「标准」（候选 16pt、译文 13pt）的缩放倍数
+    let scale: Double
+}
+
 enum Preferences {
     /// 第一个为默认方案
     static let schemes: [PinyinScheme] = [
@@ -24,7 +31,15 @@ enum Preferences {
     static let nonLatinLanguages = ["ja", "ko", "ru", "uk", "ar", "th", "hi"]
     static let foreignLanguages = latinLanguages + nonLatinLanguages
 
+    static let candidateSizes: [CandidateSize] = [
+        CandidateSize(id: "standard", name: "标准", scale: 1),
+        CandidateSize(id: "large", name: "大", scale: 1.25),
+        CandidateSize(id: "xlarge", name: "特大", scale: 1.5),
+    ]
+    static let defaultCandidateSizeID = "standard"
+
     private static let schemeKey = "pinyinScheme"
+    private static let candidateSizeKey = "candidateSize"
     private static let foreignLanguageKey = "foreignLanguage"
     private static let buffersSentenceKey = "buffersSentence"
     private static let dictionaryUpdatedAtKey = "dictionaryUpdatedAt"
@@ -120,6 +135,19 @@ enum Preferences {
     static var buffersSentence: Bool {
         get { UserDefaults.standard.object(forKey: buffersSentenceKey) as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: buffersSentenceKey) }
+    }
+
+    static var candidateSizeID: String {
+        get {
+            guard let stored = UserDefaults.standard.string(forKey: candidateSizeKey),
+                  candidateSizes.contains(where: { $0.id == stored }) else { return defaultCandidateSizeID }
+            return stored
+        }
+        set { UserDefaults.standard.set(newValue, forKey: candidateSizeKey) }
+    }
+
+    static var candidateScale: Double {
+        candidateSizes.first { $0.id == candidateSizeID }?.scale ?? 1
     }
 
     static var foreignLanguage: String {
